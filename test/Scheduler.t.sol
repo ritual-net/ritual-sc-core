@@ -1244,6 +1244,49 @@ contract SchedulerTest is Test {
         ownedScheduler.setScheduledResidencyFeePerBlock(0.03 ether);
     }
 
+    /// @notice Each execution must settle at its own base fee and credit the current proposer.
+    function testFuzzRecurringExecutionFeeAccounting(uint64 tipSeed, uint64 baseSeed, uint96 valueSeed) public {
+        uint256 maxFee = 20 gwei;
+        uint256 tip = bound(tipSeed, 1, maxFee - 1);
+        uint256 value = bound(valueSeed, 0, 1 ether);
+        uint32 gasLimit = 500_000;
+        uint32 frequency = 10;
+
+        // Start below the cap, then cross it without exceeding the maximum base fee.
+        uint256 firstBase = bound(baseSeed, 1, maxFee - tip);
+        uint256 secondBase = bound(baseSeed, maxFee - tip + 1, maxFee);
+        vm.fee(firstBase);
+        uint256 callId = callee.schedule(scheduler, gasLimit, 2, frequency, 5, maxFee, tip, value);
+
+        for (uint256 i; i < 2; ++i) {
+            uint256 base = i == 0 ? firstBase : secondBase;
+            address proposer = i == 0 ? address(0xA11CE) : address(0xCAFE);
+            vm.fee(base);
+            vm.coinbase(proposer);
+            uint256 sponsorBefore = wallet.availableBalance(address(callee));
+            uint256 proposerBefore = wallet.availableBalance(proposer);
+            uint256 burnBefore = BURN_ADDRESS.balance;
+            uint256 targetBefore = address(callee).balance;
+            uint256 schedulerBefore = address(scheduler).balance;
+
+            vm.roll(block.number + frequency);
+            vm.prank(SYSTEM_ACCOUNT);
+            scheduler.execute(callId, i);
+
+            uint256 burned = BURN_ADDRESS.balance - burnBefore;
+            uint256 gasUsed = burned / base;
+            uint256 credited = wallet.availableBalance(proposer) - proposerBefore;
+            assertEq(callee.lastExecutionIndex(), i);
+            assertGt(gasUsed, 0);
+            assertLe(gasUsed, gasLimit);
+            assertEq(burned, gasUsed * base);
+            assertEq(credited, gasUsed * (i == 0 ? tip : maxFee - base));
+            assertEq(address(callee).balance - targetBefore, value);
+            assertEq(sponsorBefore - wallet.availableBalance(address(callee)), burned + credited + value);
+            assertEq(address(scheduler).balance, schedulerBefore);
+        }
+    }
+
     function testExecuteSettlesExactEip1559MoneyFlow() public {
         uint256 baseFeePerGas = 2 gwei;
         uint256 priorityFeePerGas = 3 gwei;
